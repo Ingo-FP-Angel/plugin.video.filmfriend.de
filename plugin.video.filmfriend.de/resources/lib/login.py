@@ -219,34 +219,39 @@ def pick():
             ### TODO finally stop if page after user/pass submission still contains e.g. the LPASSW form field
             ### TODO Error message is in <div class="hinweis fehler">...</div>
 
-            # CONSENT FORM
-            consentFormUrl = response.url
-            parsedUrl = urllib.parse.urlparse(consentFormUrl)
-            consentBaseUrl = f'{parsedUrl.scheme}://{parsedUrl.hostname}{parsedUrl.path}'
-            lm4utils.log(f'[{__addonid__}] consentBaseUrl: {consentBaseUrl}')
+            # Some libraries (e.g. PBZ Zürich) skip the consent page when consent was
+            # already given and redirect straight to the sign-in/completed page with ?code=...
+            alreadyCompleted = urllib.parse.parse_qs(urllib.parse.urlparse(response.url).query).get('code') is not None
+            lm4utils.log(f'[{__addonid__}] consent step needed: {not alreadyCompleted}')
+            if not alreadyCompleted:
+                # CONSENT FORM
+                consentFormUrl = response.url
+                parsedUrl = urllib.parse.urlparse(consentFormUrl)
+                consentBaseUrl = f'{parsedUrl.scheme}://{parsedUrl.hostname}{parsedUrl.path}'
+                lm4utils.log(f'[{__addonid__}] consentBaseUrl: {consentBaseUrl}')
 
-            # Find form action in <form action="MATCH" ...>
-            match = re.search(r'<form[^>]*action="([^"]+)"', response.text)
-            if match is None:
-                lm4utils.log(f'[{__addonid__}] could not find consent form action in response body')
-                lm4utils.displayMsg(lm4utils.getTranslation(30506), lm4utils.getTranslation(30507))
-                return
+                # Find form action in <form action="MATCH" ...>
+                match = re.search(r'<form[^>]*action="([^"]+)"', response.text)
+                if match is None:
+                    lm4utils.log(f'[{__addonid__}] could not find consent form action in response body')
+                    lm4utils.displayMsg(lm4utils.getTranslation(30506), lm4utils.getTranslation(30507))
+                    return
 
-            action_value = match.group(1)
-            consentUrl = urllib.parse.urljoin(consentBaseUrl, action_value)
+                action_value = match.group(1)
+                consentUrl = urllib.parse.urljoin(consentBaseUrl, action_value)
 
-            formdata = 'CLOGIN=Zustimmen+und+fortfahren'
-            headers = {
-                **commonHeaders,
-                "Content-Type": 'application/x-www-form-urlencoded',
-                'Origin': baseUrl,
-                'Referer': loginSubmitUrl,
-            }
-            lm4utils.log(f'[{__addonid__}] consent POST: {consentUrl}')
-            response = session.post(consentUrl, headers=headers, data=formdata)
-            lm4utils.log(f'[{__addonid__}] consent status: {response.status_code}')
-            lm4utils.log(f'[{__addonid__}] consent headers: {response.headers}')
-            lm4utils.log(f'[{__addonid__}] consent body: {response.text}')
+                formdata = 'CLOGIN=Zustimmen+und+fortfahren'
+                headers = {
+                    **commonHeaders,
+                    "Content-Type": 'application/x-www-form-urlencoded',
+                    'Origin': baseUrl,
+                    'Referer': loginSubmitUrl,
+                }
+                lm4utils.log(f'[{__addonid__}] consent POST: {consentUrl}')
+                response = session.post(consentUrl, headers=headers, data=formdata)
+                lm4utils.log(f'[{__addonid__}] consent status: {response.status_code}')
+                lm4utils.log(f'[{__addonid__}] consent headers: {response.headers}')
+                lm4utils.log(f'[{__addonid__}] consent body: {response.text}')
 
             # GET BEARER TOKENS
             parsedUrl = urllib.parse.urlparse(response.url)
