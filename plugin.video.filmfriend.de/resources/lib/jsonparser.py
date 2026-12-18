@@ -2,6 +2,7 @@
 import base64
 import json
 import time
+import urllib.parse
 
 import requests
 import xbmcaddon
@@ -79,6 +80,8 @@ def fetchJson(url,headers=None):
 		})
 
 	response = requests.get(url,headers=headers)
+	if response.status_code > 299:
+		lm4utils.log(f'[{__addonid__}] fetchJson {url} -> {response.status_code}: {response.text[:500]}')
 	if response.status_code == 401:
 		xbmcgui.Dialog().ok(__addonname__, lm4utils.getTranslation(30509))
 		return
@@ -115,8 +118,122 @@ def parseWatchList(params,content='videos'):
 	j = fetchJson(f'https://api.tenant.frontend.vod.filmwerte.de/v11/{lm4utils.getSetting("tenant")}/watchlist{params}',headers)
 	return parseResponse(j,content)
 
+# library list / tenant group per country (same ids as in login.py)
+_countryTenantGroups = {
+	'at': '8bd3757f-bb3f-4ffe-9543-3424497ef47d',
+	'be': '4a77619f-0d4a-48ad-bf45-5bb606d78be3',
+	'de': 'fba2f8b5-6a3a-4da3-b555-21613a88d3ef',
+	'ch': 'b9b657d4-48c4-4827-a257-d1b0b44a278a',
+	'fr': '8737e70b-fc96-4512-900d-5983294a41dc',
+	'li': '98c45053-c03a-4a40-9840-a97441ad3413',
+	'lu': '84976d73-3277-452f-9d82-c89967118f7f',
+}
+
+def _toV20Params(params):
+	# old tenant-group search used kinds=Video&videoKinds=Movie, v20 uses kinds=Movie directly
+	q = urllib.parse.parse_qsl(params.lstrip('?'), keep_blank_values=False)
+	videoKinds = [v for k, v in q if k == 'videoKinds']
+	out = []
+	for k, v in q:
+		if k in ('facets', 'videoKinds'):
+			continue
+		if k == 'kinds' and v == 'Video':
+			if any(kk in ('season', 'seasonId') for kk, _ in q):
+				out.append(('kinds', 'Episode'))
+			else:
+				for vk in (videoKinds or ['Movie']):
+					out.append(('kinds', vk))
+			continue
+		if k == 'orderBy' and v in ('MonthlyImpressionScore',):
+			# not accepted by v20 anymore -> let the server use its default order
+			continue
+		if k == 'orderBy' and v in ('GermanName', 'EnglishName', 'FrenchName', 'ItalianName', 'GermanOrder', 'EnglishOrder', 'FrenchOrder', 'ItalianOrder'):
+			v = 'Title'
+		# v20 filter names (the website uses categoryIds=...; old API used categories=...)
+		k = {'series': 'seriesId', 'season': 'seasonId', 'categories': 'categoryIds', 'genres': 'genreIds'}.get(k, k)
+		out.append((k, v))
+	return '?' + urllib.parse.urlencode(out)
+
+def _getV20(url, headers):
+	h = {'Accept-Language': langCode}
+	if headers:
+		h.update(headers)
+	for attempt in range(2):
+		lm4utils.log(f'[{__addonid__}] search GET: {url}')
+		response = requests.get(url, headers=h)
+		if response.status_code == 400 and attempt == 0 and 'orderBy' in response.text:
+			# v20 rejects some old sort orders (e.g. GermanName) -> retry without sorting
+			lm4utils.log(f'[{__addonid__}] orderBy rejected, retrying without: {response.text[:300]}')
+			parsed = urllib.parse.urlparse(url)
+			q = [(k, v) for k, v in urllib.parse.parse_qsl(parsed.query) if k not in ('orderBy', 'sortDirection')]
+			url = parsed._replace(query=urllib.parse.urlencode(q)).geturl()
+			continue
+		break
+	if response.status_code == 401:
+		xbmcgui.Dialog().ok(__addonname__, lm4utils.getTranslation(30509))
+		return None
+	if response.status_code > 299:
+		lm4utils.log(f'[{__addonid__}] search failed {response.status_code}: {response.text[:500]}')
+		xbmcgui.Dialog().notification(__addonname__, f'HTTP {response.status_code}', xbmcgui.NOTIFICATION_ERROR)
+		return None
+	return response.json()
+
+def _filterByParent(j, params):
+	# safety net: if the server ignores the series/season filter, drop results that belong elsewhere
+	if not j or 'results' not in j:
+		return j
+	q = dict(urllib.parse.parse_qsl(params.lstrip('?')))
+	wanted = None
+	if q.get('series'):
+		wanted = ('series', q['series'])
+	elif q.get('season'):
+		wanted = ('season', q['season'])
+	if wanted is None:
+		return j
+	parentKey, parentId = wanted
+	kept = []
+	for item in j['results']:
+		result = item.get('result') or item.get(str(item.get('kind', '')).lower()) or {}
+		parent = result.get(parentKey) or {}
+		if parent.get('id') == parentId:
+			kept.append(item)
+	lm4utils.log(f'[{__addonid__}] filter {parentKey}={parentId}: kept {len(kept)} of {len(j["results"])} results')
+	j['results'] = kept
+	return j
+
 def parseSearch(params,content='videos'):
-	j = fetchJson(f'{base}/tenant-groups/fba2f8b5-6a3a-4da3-b555-21613a88d3ef/search{params}')
+	tenant = lm4utils.getSetting('tenant')
+	if tenant == '':
+		lm4utils.displayMsg(lm4utils.getTranslation(30512), lm4utils.getTranslation(30513))
+		return _emptyPage(content)
+
+	_checkTokenExpired()
+	token = lm4utils.getSetting('access_token')
+	headers = {'Authorization': f'Bearer {token}'} if token else None
+
+	q = dict(urllib.parse.parse_qsl(params.lstrip('?')))
+	apiV20 = f'https://api.tenant.frontend.vod.filmwerte.de/v20/{tenant}'
+	if q.get('kinds') == 'Season' and q.get('series'):
+		# v20: seasons of a series come from their own endpoint (plain list)
+		seasons = _getV20(f"{apiV20}/series/{q['series']}/seasons", headers) or []
+		seriesInfo = {'id': q['series'], 'title': q.get('seriesTitle', '')}
+		for season in seasons:
+			if not season.get('series'):
+				season['series'] = seriesInfo
+		j = {'results': [{'kind': 'Season', 'season': x} for x in seasons]}
+	elif q.get('season'):
+		# v20: episodes of a season (plain list)
+		episodes = _getV20(f"{apiV20}/seasons/{q['season']}/episodes", headers) or []
+		for ep in episodes:
+			ep['_seasonNumber'] = q.get('seasonNumber')
+		j = {'results': [{'kind': 'Episode', 'episode': x} for x in episodes]}
+	else:
+		url = f'{apiV20}/search{_toV20Params(params)}'
+		j = _getV20(url, headers)
+	try:
+		lm4utils.log(f'[{__addonid__}] search response (first 3000 chars): {json.dumps(j)[:3000]}')
+	except Exception:
+		pass
 	return parseResponse(j,content)
 
 def parseResponse(responseJson, content='videos'):
@@ -135,51 +252,56 @@ def parseResponse(responseJson, content='videos'):
 			d['metadata']['plot'] = _getString(result,'synopsis')
 			d['metadata']['art'] = _getArt(result)
 
-			d['params']['params'] = f'?kinds=Season&series={result["id"]}&orderBy={lang["order"]}&sortDirection=Ascending'
+			d['params']['params'] = f'?kinds=Season&series={result["id"]}&seriesTitle={urllib.parse.quote(d["metadata"]["name"] or "")}'
 			res['items'].append(d)
 
 
 		elif item['kind'] == 'Season':
 			d = {'type':'season', 'params':{'mode':'listSearch', 'content':'episodes'}, 'metadata':{'art':{},'genres':[]}}
-			d['metadata']['name'] = f"{_getString(result['series'],'title')} - Season {str(result['seasonNumber'])}"
+			seriesInfo = result.get('series') or {}
+			seriesName = _getString(seriesInfo,'title')
+			d['metadata']['name'] = f"{seriesName} - Staffel {str(result['seasonNumber'])}" if seriesName else f"Staffel {str(result['seasonNumber'])}"
 			d['metadata']['plot'] = _getString(result,'synopsis')
 
 			d['metadata']['season'] = result['seasonNumber']
-			d['metadata']['mpaa'] = result['motionPictureContentRating']
+			d['metadata']['mpaa'] = _plain(result.get('motionPictureContentRating'))
 			d['metadata']['art'] = _getArt(result)
-			if 'genres' in result['series']:
-				for genre in result['series']['genres']:
+			if seriesInfo.get('genres'):
+				for genre in seriesInfo['genres']:
 					d['metadata']['genres'].append(_getString(genre,'name'))
-			if 'releaseDate' in result:
+			if result.get('releaseDate'):
 				d['metadata']['year'] = result['releaseDate'][:4]
 				d['metadata']['premiered'] = result['releaseDate'][:10]
 				d['metadata']['aired'] = result['releaseDate'][:10]
 
-			d['params']['params'] = f'?kinds=Video&season={result["id"]}&orderBy={lang["order"]}&sortDirection=Ascending'
+			d['params']['params'] = f'?kinds=Video&season={result["id"]}&seasonNumber={result["seasonNumber"]}'
 			res['items'].append(d)
 
 
-		elif item['kind'] == 'Video' or item['kind'] == 'Movie':
+		elif item['kind'] in ('Video', 'Movie', 'Episode'):
 			d = {'type':'movie', 'params':{'mode':'playVideo'}, 'metadata':{'art':{},'actors':[],'directors':[],'artists':[],'writers':[],'genres':[],'credits':[]}}
 			d['metadata']['name'] = _getString(result,'title')
-			if 'originalTitle' in result:
-				d['metadata']['originaltitle'] = result['originalTitle']
+			if result.get('originalTitle'):
+				d['metadata']['originaltitle'] = _plain(result['originalTitle'])
 			d['metadata']['plot'] = _getString(result,'synopsis')
 			d['metadata']['plotoutline'] = _getString(result,'teaser')
 
-			if 'season' in result:
+			if result.get('season'):
 				d['metadata']['season'] = result['season']['seasonNumber']
-			if 'episodeNumber' in result:
+			elif result.get('_seasonNumber'):
+				d['metadata']['season'] = int(result['_seasonNumber'])
+			if result.get('episodeNumber') is not None:
 				d['metadata']['episode'] = result['episodeNumber']
+				d['metadata']['name'] = f"{result['episodeNumber']}. {d['metadata']['name']}"
 				d['type'] = 'episode'
-			d['metadata']['duration'] = result['runtime']
-			if 'releaseDate' in result:
+			d['metadata']['duration'] = result.get('runtime') or 0
+			if result.get('releaseDate'):
 				d['metadata']['year'] = result['releaseDate'][:4]
 				d['metadata']['premiered'] = result['releaseDate'][:10]
 				d['metadata']['aired'] = result['releaseDate'][:10]
 			d['metadata']['art'] = _getArt(result)
 
-			if 'participations' in result:
+			if result.get('participations'):
 				for participant in result['participations']:
 					if participant['kind'] in ['Actor', 'Voice']:
 						d['metadata']['actors'].append({'role':participant.get('englishDescription',''),'name':_getName(participant)})
@@ -191,7 +313,7 @@ def parseResponse(responseJson, content='videos'):
 						d['metadata']['writers'].append(_getName(participant))
 					elif participant['kind'] in ['Misc', 'Camera']:
 						d['metadata']['credits'].append(_getName(participant))
-			if 'genres' in result:
+			if result.get('genres'):
 				for genre in result['genres']:
 					d['metadata']['genres'].append(_getString(genre,'name'))
 
@@ -332,18 +454,28 @@ def _getNewToken():
 	lm4utils.setSetting('access_token', j['access_token'])
 	lm4utils.setSetting('refresh_token', j['refresh_token'])
 
+def _plain(v):
+	# v20 returns localized fields as {"value": "...", "language": "DE"}
+	if isinstance(v, dict):
+		v = v.get('value', '')
+	if v is None:
+		return ''
+	return v if isinstance(v, str) else str(v)
+
 def _getString(d,k):
+	if not isinstance(d, dict):
+		return ''
+	# v20 format: plain key ("title", "synopsis", "name"), possibly a value object
+	if k in d and d.get(k) is not None:
+		return _plain(d.get(k))
+	# old format: language specific keys (germanTitle, englishTitle, ...)
 	try:
 		s = d.get(lang[k], '')
-		if s != '':
-			return s
-		else:
-			return d[english[k]]
-	except:
-		try:
-			return d.get(k)
-		except:
-			return ''
+		if s:
+			return _plain(s)
+		return _plain(d.get(english[k], ''))
+	except Exception:
+		return ''
 
 def _getName(participant):
 	if 'firstName' in participant['person']:
